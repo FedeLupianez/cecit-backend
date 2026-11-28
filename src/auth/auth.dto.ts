@@ -1,4 +1,4 @@
-import { IsEmail, IsNotEmpty, IsString } from 'class-validator';
+import { IsEmail, IsNotEmpty, IsOptional, IsString } from 'class-validator';
 
 export interface jwt_payload {
     sub: string;
@@ -43,6 +43,7 @@ export class UpdateProfileDTO {
     @IsEmail()
     @IsNotEmpty()
     email: string;
+    @IsOptional()
     @IsEmail()
     new_email?: string;
     @IsString()
