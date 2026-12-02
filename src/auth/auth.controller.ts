@@ -74,6 +74,7 @@ export class AuthController {
         return {
             access_token: newTokens.access_token,
             profile: newTokens.profile,
+            expires_at: newTokens.expires_at,
         };
     }
 
@@ -85,6 +86,7 @@ export class AuthController {
         return {
             access_token: newTokens.access_token,
             profile: newTokens.profile,
+            expires_at: newTokens.expires_at,
         };
     }
 
@@ -96,6 +98,7 @@ export class AuthController {
         return {
             access_token: newTokens.access_token,
             profile: newTokens.profile,
+            expires_at: newTokens.expires_at,
         };
     }
 
