@@ -16,7 +16,6 @@ import {
     RefreshResult,
     RefreshTokenSaveDTO,
 } from './auth.dto';
-import { TokensInterface } from './auth.dto';
 import { AccountsService } from 'src/entities/accounts/accounts.service';
 import { AccountsEntity } from 'src/entities/accounts/accounts.entity';
 import {
@@ -76,8 +75,8 @@ export class AuthService {
         if (!tokenHashed) {
             throw new BadRequestException('Token is empty');
         }
-        // Solo se traen las columnas que el refresh usa: la fila de
-        // Accounts arrastra el hash de argon2 y no se necesita.
+        // Solo se trae el role del account; evitamos cargar la relación completa
+        // y el hash de password. TypeORM 0.3+ permite select anidado.
         const storedToken = await this.refreshTokenRepo.findOne({
             where: { token_hash: tokenHashed },
             relations: ['account'],
@@ -86,7 +85,7 @@ export class AuthService {
                 email: true,
                 expires_at: true,
                 revoked: true,
-                account: { id_account: true, email: true, role: true },
+                account: { role: true, email: true, id_account: true },
             },
         });
         if (!storedToken) {
@@ -105,7 +104,7 @@ export class AuthService {
         }
         return true;
     }
-    async register(account: AccountCreateDTO): Promise<TokensInterface> {
+    async register(account: AccountCreateDTO): Promise<RefreshResult> {
         this.logger.info(`Registering new account: ${account.email}`);
         // Normalize ID (generated as uppercase hex) to avoid case-sensitivity issues
         const normalizedId = account.id_account.trim().toUpperCase();
@@ -131,7 +130,7 @@ export class AuthService {
         return this.generateTokens(newUser);
     }
 
-    async login(userLogin: LoginDTO): Promise<TokensInterface> {
+    async login(userLogin: LoginDTO): Promise<RefreshResult> {
         this.logger.info(`Login attempt: ${userLogin.email}`);
         const user = await this.validateUser(userLogin.email, userLogin.password);
         if (!user) throw new UnauthorizedException('Invalid credentials');
@@ -141,7 +140,10 @@ export class AuthService {
     async refresh(token: string): Promise<RefreshResult> {
         const actualToken = await this.getRefreshToken(this.hashToken(token));
         const account = actualToken.account;
-        if (!account) throw new UnauthorizedException('Invalid token');
+        if (!account) {
+            this.logger.error(`Token de ${actualToken.email} no tiene account`);
+            throw new UnauthorizedException('Invalid token');
+        }
 
         const now = Date.now();
         const expiresAt = actualToken.expires_at.getTime();
@@ -150,6 +152,7 @@ export class AuthService {
             await this.validateRefreshToken(actualToken);
         } catch {
             // Token vencido o revocado: se elimina y se rechaza.
+            this.logger.error(`Token de ${actualToken.email} inválido en validación`)
             await this.refreshTokenRepo.delete({ token_hash: actualToken.token_hash });
             throw new UnauthorizedException('Invalid token');
         }
@@ -166,20 +169,15 @@ export class AuthService {
                 ? new Date(Date.now() + REFRESH_GRACE_MS)
                 : null;
 
-        // El insert del nuevo y el acortamiento del viejo tocan filas
-        // distintas, así que van en paralelo: una sola ida y vuelta en vez
-        // de dos. Si el update falla, el token nuevo queda huérfano y el cron
-        // lo purga; no se emite nada inconsistente.
         const saved = await this.saveRefreshToken({ token: newToken, email: actualToken.email });
-        await Promise.all([
-            Promise.resolve(saved),
-            graceExpiresAt
-                ? this.refreshTokenRepo.update(
-                    { token_hash: actualToken.token_hash },
-                    { expires_at: graceExpiresAt },
-                )
-                : Promise.resolve(),
-        ]);
+
+        // Grace period UPDATE: fire-and-forget para no bloquear el response.
+        // Si falla, el cron diario lo limpia; no hay inconsistencia.
+        if (graceExpiresAt) {
+            this.refreshTokenRepo
+                .update({ token_hash: actualToken.token_hash }, { expires_at: graceExpiresAt })
+                .catch(() => { });
+        }
 
         const payload: jwt_payload = {
             sub: account.id_account,
@@ -242,9 +240,9 @@ export class AuthService {
         id_account: string;
         email: string;
         role: string;
-    }): Promise<TokensInterface> {
+    }): Promise<RefreshResult> {
         const refresh_token = this.generateRefreshToken();
-        await this.saveRefreshToken({
+        const saved = await this.saveRefreshToken({
             token: refresh_token,
             email: account.email,
         });
@@ -257,6 +255,12 @@ export class AuthService {
         return {
             access_token: this.signAccessToken(payload),
             refresh_token,
+            profile: {
+                user_id: account.id_account,
+                email: account.email,
+                role: account.role,
+            },
+            expires_at: saved.expires_at.toISOString(),
         };
     }
 
@@ -267,12 +271,14 @@ export class AuthService {
         const expiresAt = new Date();
         expiresAt.setDate(expiresAt.getDate() + days);
 
-        const stored = await this.refreshTokenRepo.createQueryBuilder()
-            .insert().into(RefreshTokenEntity).values({ email: token.email, token_hash: this.hashToken(token.token), expires_at: expiresAt })
-            .returning('token_hash, email, expires_at, created_at')
-            .execute();
-        if (!stored.raw[0]) throw new InternalServerErrorException('Error saving token');
-        return stored.raw[0];
+        const entity = this.refreshTokenRepo.create({
+            email: token.email,
+            token_hash: this.hashToken(token.token),
+            expires_at: expiresAt,
+        });
+        const saved = await this.refreshTokenRepo.save(entity);
+        if (!saved) throw new InternalServerErrorException('Error saving token');
+        return saved;
     }
 
     getEmail(token: string) {

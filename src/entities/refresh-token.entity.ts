@@ -12,6 +12,7 @@ import { AccountsEntity } from './accounts/accounts.entity';
 import { createHash } from 'node:crypto';
 
 @Entity('RefreshTokens')
+@Index(['token_hash', 'expires_at', 'revoked'])
 export class RefreshTokenEntity {
     @PrimaryColumn({ type: 'binary', length: 32 })
     token_hash: Buffer;
